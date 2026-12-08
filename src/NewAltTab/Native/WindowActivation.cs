@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace NewAltTab.Native;
 
 internal static class WindowActivation
@@ -14,19 +16,18 @@ internal static class WindowActivation
         if (Win32.SetForegroundWindow(hwnd))
             return;
 
-        // Share the foreground input queue for this activation only.
-        var foregroundThread = Win32.GetWindowThreadProcessId(Win32.GetForegroundWindow(), out _);
-        var callingThread = Win32.GetCurrentThreadId();
-        if (foregroundThread == 0 || foregroundThread == callingThread ||
-            !Win32.AttachThreadInput(callingThread, foregroundThread, true))
-            return;
-        try
-        {
-            Win32.SetForegroundWindow(hwnd);
-        }
-        finally
-        {
-            Win32.AttachThreadInput(callingThread, foregroundThread, false);
-        }
+        // Like AltTaber: an empty keyboard input grants foreground permission
+        // without changing Alt or delivering a real shortcut to the current app.
+        SendInput(1, [new Input { Type = 1 }], Marshal.SizeOf<Input>());
+        Win32.SetForegroundWindow(hwnd);
     }
+
+    [StructLayout(LayoutKind.Sequential, Size = 40)]
+    private struct Input
+    {
+        public uint Type;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern uint SendInput(uint count, Input[] inputs, int size);
 }

@@ -24,6 +24,9 @@ internal static class Win32
         public uint Flags;
     }
 
+    internal delegate nint WindowProc(nint hwnd, uint message, nint wParam, nint lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] internal static extern int MessageBox(nint hwnd, string text, string caption, uint flags);
+    [DllImport("user32.dll")] internal static extern bool ShowWindow(nint hwnd, int command);
     internal delegate bool EnumWindowProc(nint hwnd, nint parameter);
     internal delegate void WinEventProc(
         nint hook, uint kind, nint hwnd, int objectId, int childId, uint thread, uint time);
@@ -78,6 +81,47 @@ internal static class Win32
     [DllImport("dwmapi.dll")] internal static extern int DwmGetWindowAttribute(nint hwnd, int attribute, out int data, int size);
     [DllImport("dwmapi.dll")] internal static extern int DwmSetWindowAttribute(nint hwnd, int attribute, in int data, int size);
     [DllImport("shcore.dll")] internal static extern int GetDpiForMonitor(nint monitor, int type, out uint x, out uint y);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AccentPolicy
+    {
+        public int AccentState;
+        public int AccentFlags;
+        public int GradientColor;
+        public int AnimationId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowCompositionAttributeData
+    {
+        public int Attribute;
+        public nint Data;
+        public int SizeOfData;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern int SetWindowCompositionAttribute(nint hwnd, ref WindowCompositionAttributeData data);
+
+    /// <summary>
+    /// 给窗口挂上亚克力模糊（ACCENT_ENABLE_ACRYLICBLURBEHIND）。
+    /// <paramref name="argb"/> 是 0xAABBGGRR 染色，A 越小越透。
+    /// </summary>
+    internal static int EnableAcrylicBlur(nint hwnd, uint argb)
+    {
+        var policy = new AccentPolicy { AccentState = 4, AccentFlags = 0, GradientColor = unchecked((int)argb) };
+        var size = Marshal.SizeOf<AccentPolicy>();
+        var buffer = Marshal.AllocHGlobal(size);
+        try
+        {
+            Marshal.StructureToPtr(policy, buffer, false);
+            var data = new WindowCompositionAttributeData { Attribute = 19, Data = buffer, SizeOfData = size };
+            return SetWindowCompositionAttribute(hwnd, ref data);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
 
     internal static string WindowClass(nint hwnd)
     {

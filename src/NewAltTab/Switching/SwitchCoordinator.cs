@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Windows.Threading;
+using Microsoft.UI.Dispatching;
 using NewAltTab.Native;
 using NewAltTab.Overlay;
 using NewAltTab.Windows;
@@ -11,7 +11,7 @@ internal sealed class SwitchCoordinator : IDisposable
 {
     private readonly WindowCatalog catalog;
     private readonly SwitchOverlay overlay;
-    private readonly DispatcherTimer activationCheck;
+    private readonly DispatcherQueueTimer activationCheck;
     private readonly Action<string> showMessage;
     private readonly Queue<SwitchInput> inputs = new();
     private SwitchSession? session;
@@ -27,12 +27,12 @@ internal sealed class SwitchCoordinator : IDisposable
         this.showMessage = showMessage;
         catalog.WindowsChanged += UpdateWindows;
         catalog.ForegroundChanged += DrainInputs;
+        overlay.ForegroundActivated += DrainInputs;
         overlay.OptionClicked += CommitSelection;
         overlay.OptionPressed += SelectOption;
-        activationCheck = new DispatcherTimer(DispatcherPriority.Background, overlay.Dispatcher)
-        {
-            Interval = TimeSpan.FromMilliseconds(180)
-        };
+        activationCheck = overlay.DispatcherQueue.CreateTimer();
+        activationCheck.Interval = TimeSpan.FromMilliseconds(180);
+        activationCheck.IsRepeating = false;
         activationCheck.Tick += (_, _) => FinishActivation();
     }
 
@@ -64,6 +64,9 @@ internal sealed class SwitchCoordinator : IDisposable
                 activationCheck.Stop();
                 CloseSession();
             }
+            // Native foreground activation may finish after ShowWindow returns.
+            if (session is not null && overlay.IsVisible && !overlay.IsActive)
+                return;
             if (!inputs.TryDequeue(out var input))
                 return;
             Process(input);
@@ -218,6 +221,7 @@ internal sealed class SwitchCoordinator : IDisposable
         activationCheck.Stop();
         catalog.WindowsChanged -= UpdateWindows;
         catalog.ForegroundChanged -= DrainInputs;
+        overlay.ForegroundActivated -= DrainInputs;
         overlay.OptionClicked -= CommitSelection;
         overlay.OptionPressed -= SelectOption;
     }

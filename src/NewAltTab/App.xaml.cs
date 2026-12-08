@@ -1,8 +1,8 @@
 using System;
 using System.ComponentModel;
 using System.Threading;
-using System.Windows;
-using System.Windows.Threading;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
 using NewAltTab.Native;
 using NewAltTab.Overlay;
 using NewAltTab.Switching;
@@ -19,55 +19,50 @@ public partial class App : Application
     private WindowCatalog? catalog;
     private SwitchCoordinator? switching;
     private TrayMenu? tray;
+    private SwitchOverlay? overlay;
 
-    protected override void OnStartup(StartupEventArgs e)
+    public App() => InitializeComponent();
+
+    protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        base.OnStartup(e);
         instance = new Mutex(false, $@"Local\NewAltTab-{Environment.UserName}", out var first);
         if (!first)
         {
-            Shutdown();
+            Exit();
             return;
         }
 
-        tray = new TrayMenu(() => Shutdown());
+        overlay = new SwitchOverlay();
+        tray = new TrayMenu(overlay.Handle, Shutdown, overlay);
         catalog = new WindowCatalog();
-        var overlay = new SwitchOverlay();
         overlay.WarmUp(catalog.Capture());
         switching = new SwitchCoordinator(catalog, overlay, tray.ShowMessage);
+        var queue = overlay.DispatcherQueue;
         keyboard = new KeyboardHook();
         try
         {
-            keyboard.Start(input => Dispatcher.BeginInvoke(DispatcherPriority.Input,
-                new Action(() => switching.Handle(input))));
+            keyboard.Start(input => queue.TryEnqueue(DispatcherQueuePriority.High,
+                () => switching.Handle(input)));
+            mouse = new MouseHook();
+            mouse.Start(() => switching.IsActive, delta => queue.TryEnqueue(DispatcherQueuePriority.High,
+                () => switching.Scroll(delta)));
         }
         catch (Win32Exception error)
         {
-            MessageBox.Show($"无法启用切换快捷键。{error.Message}", "New Alt+Tab");
-            Shutdown(1);
-            return;
-        }
-
-        mouse = new MouseHook();
-        try
-        {
-            mouse.Start(() => switching.IsActive, delta => Dispatcher.BeginInvoke(DispatcherPriority.Input,
-                new Action(() => switching.Scroll(delta))));
-        }
-        catch (Win32Exception)
-        {
-            // 滚轮切换是附加能力，钩子失败不影响键盘切换。
+            Win32.MessageBox(0, error.Message, "New Alt+Tab", 0x10);
+            Shutdown();
         }
     }
 
-    protected override void OnExit(ExitEventArgs e)
+    private void Shutdown()
     {
         mouse?.Dispose();
         keyboard?.Dispose();
         switching?.Dispose();
         catalog?.Dispose();
         tray?.Dispose();
+        overlay?.Close();
         instance?.Dispose();
-        base.OnExit(e);
+        Exit();
     }
 }

@@ -1,141 +1,212 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Interop;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
-using System.Windows.Threading;
-using Microsoft.Win32;
+using Microsoft.UI;
+using Microsoft.UI.Composition;
+using Microsoft.UI.Composition.SystemBackdrops;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 using NewAltTab.Native;
 using NewAltTab.Switching;
 using NewAltTab.Windows;
-using Point = System.Windows.Point;
+using Windows.Foundation;
+using Windows.Graphics;
+using WinRT;
+using WinRT.Interop;
 
 namespace NewAltTab.Overlay;
 
-internal partial class SwitchOverlay : Window
+public sealed partial class SwitchOverlay : Window
 {
-    private sealed record Card(Border Frame, Border Outline, Border? Preview, Image Icon, WindowRef Window,
-        double AspectRatio);
+    private sealed record Card(Grid Container, Border Outline, Border? Preview, Image Icon,
+        WindowRef Window, double AspectRatio);
 
+    // 应用卡片的自适应尺寸：图标最大 128，数量多时整体等比缩小以始终铺满一行。
+    private const double AppIconMax = 90;
+    private const double AppIconMin = 24;
+    private const double AppCardInset = 26;   // 卡片比图标大出来的部分（描边 + 留白）
+    private const double AppCardGap = 8;      // 卡片间距
+    private const double PanelHorizontal = 38; // Surface 左右内边距 + 边框
+    private const double PanelVertical = 34;   // Surface 上下内边距 + 边框
+
+    // 窗口缩略图：单张最大高度 240，按可用空间尽量取大，放不下再逐档缩小。
+    private const double PreviewMax = 240;
+    private const double PreviewMin = 90;
+    private const double PreviewInset = 6;                  // 缩略图与卡片边框之间的留白
+    private const double PreviewPad = PreviewInset * 2 + 4; // 卡片里缩略图以外的宽/高（留白 + 描边）
+    private const double PreviewChrome = PreviewPad + 29;   // 再加上标题行
+
+    // 面板不透明度（%）：100 = 不透明，越低越透，低于 100 时走亚克力。
+    private int opacity = 100;
     private readonly AppPresentation presentation = new();
     private readonly List<Card> cards = [];
     private readonly Dictionary<nint, DwmThumbnails> thumbnails = [];
-    private nint hwnd;
-    private nint monitor;
+    private readonly SolidColorBrush transparent = new(Colors.Transparent);
+    private readonly SolidColorBrush accent = new(ColorHelper.FromArgb(255, 0, 120, 212));
+    private readonly SolidColorBrush selection = new(ColorHelper.FromArgb(28, 0, 120, 212));
+    private readonly SolidColorBrush hover = new(ColorHelper.FromArgb(20, 128, 128, 128));
+    private readonly DispatcherTimer frameTimer = new() { Interval = TimeSpan.FromMilliseconds(16) };
+    private readonly AppWindow appWindow;
+    private DesktopAcrylicController? acrylic;
+    private SystemBackdropConfiguration? config;
+    private readonly OverlappedPresenter presenter;
     private SwitchMode mode;
-    private Brush text = Brushes.Black;
-    private Brush accent = Brushes.DodgerBlue;
-    private Brush selected = Brushes.LightBlue;
-    private Brush hoverBackground = Brushes.LightBlue;
-    private Brush hoverBorder = Brushes.Gray;
-    private Brush previewBackground = Brushes.LightGray;
+    private int selectedIndex;
+    private int pressedIndex = -1;
+    private int renderFrames;
     private bool refreshQueued;
-    private bool awaitingFrame;
-    private int selectedIndex = -1;
+    private bool disposed;
+    private double scale = 1;
+    private double appCard = AppIconMax + AppCardInset;
+    private double appIcon = AppIconMax;
+    private Win32.Rect workArea;
 
-    internal event Action<int>? OptionClicked;
+    internal event Action? ForegroundActivated;
     internal event Action<int>? OptionPressed;
+    internal event Action<int>? OptionClicked;
+    internal nint Handle { get; }
+    internal bool IsVisible { get; private set; }
+    internal bool IsActive => Win32.GetForegroundWindow() == Handle;
 
-    internal SwitchOverlay()
+    public SwitchOverlay()
     {
         InitializeComponent();
-        Scroller.ScrollChanged += (_, _) => QueueThumbnails();
-        DpiChanged += (_, _) => QueueThumbnails();
-        Closed += (_, _) => { StopFrameWait(); ReleaseThumbnails(); };
-
-        hwnd = new WindowInteropHelper(this).EnsureHandle();
-        var style = Win32.GetWindowLongPtr(hwnd, -20);
-        Win32.SetWindowLongPtr(hwnd, -20, style | 0x80);
+        Handle = WindowNative.GetWindowHandle(this);
+        appWindow = AppWindow;
+        presenter = OverlappedPresenter.Create();
+        presenter.SetBorderAndTitleBar(false, false);
+        presenter.IsResizable = false;
+        presenter.IsMaximizable = false;
+        presenter.IsMinimizable = false;
+        presenter.IsAlwaysOnTop = true;
+        appWindow.SetPresenter(presenter);
+        appWindow.IsShownInSwitchers = false;
+        appWindow.SetIcon(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
+        Win32.SetWindowLongPtr(Handle, -20, Win32.GetWindowLongPtr(Handle, -20) | 0x80);
+        var disabled = 1;
+        Win32.DwmSetWindowAttribute(Handle, 3, in disabled, sizeof(int));
         var round = 2;
-        Win32.DwmSetWindowAttribute(hwnd, 33, in round, sizeof(int));
-        const int DwmTransitionsForcedDisabled = 3;
-        var disableTransitions = 1;
-        Win32.DwmSetWindowAttribute(hwnd, DwmTransitionsForcedDisabled, in disableTransitions, sizeof(int));
+        Win32.DwmSetWindowAttribute(Handle, 33, in round, sizeof(int));
+        ApplyBackdrop();
+        Scroller.ViewChanged += (_, _) => QueueThumbnails();
+        Surface.SizeChanged += (_, _) => QueueThumbnails();
+        Surface.ActualThemeChanged += (_, _) =>
+        {
+            PaintSelection();
+            ApplyBackdrop();
+        };
+        frameTimer.Tick += (_, _) => PresentFrame();
+        Activated += (_, e) =>
+        {
+            if (e.WindowActivationState != WindowActivationState.Deactivated)
+                ForegroundActivated?.Invoke();
+        };
+        Closed += (_, _) =>
+        {
+            disposed = true;
+            frameTimer.Stop();
+            ReleaseThumbnails();
+        };
+    }
+
+    /// <summary>面板不透明度（%）：100 = 不透明，越低越透。</summary>
+    internal int Opacity => opacity;
+
+    internal void SetOpacity(int percent)
+    {
+        opacity = Math.Clamp(percent, 20, 100);
+        ApplyBackdrop();
+    }
+
+    /// <summary>
+    /// 按当前档位给面板上色：100% 用不透明纯色；更低档位交给亚克力，由 Tint 层控制染色浓度，
+    /// 透过面板看到的是被模糊的背景。系统给不出亚克力时退回同档位的半透明纯色。
+    /// </summary>
+    private void ApplyBackdrop()
+    {
+        var dark = Surface.ActualTheme == ElementTheme.Dark;
+        var tint = dark ? ColorHelper.FromArgb(255, 32, 32, 32) : ColorHelper.FromArgb(255, 249, 249, 249);
+        var level = opacity / 100f;
+        var controller = level < 1f ? EnsureAcrylic(dark) : null;
+
+        if (controller is null)
+        {
+            Surface.Background = new SolidColorBrush(
+                ColorHelper.FromArgb((byte)Math.Round(level * 255), tint.R, tint.G, tint.B));
+            return;
+        }
+        controller.TintColor = tint;
+        controller.TintOpacity = level;
+        controller.LuminosityOpacity = level;
+        Surface.Background = new SolidColorBrush(Colors.Transparent);
+    }
+
+    /// <summary>懒创建亚克力控制器；拿不到活动状态就返回 null，让调用方退回纯色。</summary>
+    private DesktopAcrylicController? EnsureAcrylic(bool dark)
+    {
+        if (!DesktopAcrylicController.IsSupported())
+            return null;
+
+        if (acrylic is null)
+        {
+            // IsInputActive 必须显式给 true：面板是 NOACTIVATE 浮层，系统默认按「非活动窗口」
+            // 处理亚克力，会直接退化成不透明纯色，这时 TintOpacity 调多少都看不出变化。
+            config = new SystemBackdropConfiguration
+            {
+                IsInputActive = true,
+                Theme = dark ? SystemBackdropTheme.Dark : SystemBackdropTheme.Light
+            };
+            acrylic = new DesktopAcrylicController { Kind = DesktopAcrylicKind.Base };
+            acrylic.SetSystemBackdropConfiguration(config);
+            acrylic.AddSystemBackdropTarget(this.As<ICompositionSupportsSystemBackdrop>());
+        }
+        else
+        {
+            config!.Theme = dark ? SystemBackdropTheme.Dark : SystemBackdropTheme.Light;
+        }
+        return acrylic.State == SystemBackdropState.Active ? acrylic : null;
     }
 
     internal void WarmUp(WindowSnapshot snapshot)
     {
         foreach (var window in snapshot.Windows)
             presentation.Get(window);
-
-        monitor = Win32.MonitorFromWindow(snapshot.ForegroundHandle, 1);
-        ApplyTheme();
-        foreach (var warmMode in new[] { SwitchMode.Apps, SwitchMode.Windows })
-        {
-            var warmSnapshot = warmMode == SwitchMode.Apps
-                ? snapshot with { ForegroundWindow = null }
-                : snapshot with { ForegroundWindow = snapshot.ForegroundWindow ??
-                    System.Linq.Enumerable.FirstOrDefault(snapshot.Windows) };
-            if (SwitchSession.Start(warmMode, warmSnapshot, false) is not { } session)
-                continue;
-
-            mode = warmMode;
-            BuildCards(session);
-            Position();
-            UpdateCardVisual(session.SelectedIndex, session.SelectedIndex);
-            var size = new Size(Width, Height);
-            Surface.Measure(size);
-            Surface.Arrange(new Rect(size));
-            var frame = new RenderTargetBitmap((int)Math.Ceiling(Width), (int)Math.Ceiling(Height),
-                96, 96, PixelFormats.Pbgra32);
-            frame.Render(Surface);
-        }
-        cards.Clear();
-        Scroller.Content = null;
+        SetMonitor(snapshot.ForegroundHandle);
+        var warmSnapshot = snapshot with { ForegroundWindow = null };
+        if (SwitchSession.Start(SwitchMode.Apps, warmSnapshot, false) is not { } session)
+            return;
+        mode = SwitchMode.Apps;
+        BuildCards(session);
+        Position();
+        Cloak(true);
+        appWindow.Show(false);
+        Surface.UpdateLayout();
+        renderFrames = 0;
+        frameTimer.Start();
     }
 
     internal void ShowSession(SwitchSession session, nint originalForeground)
     {
         mode = session.Mode;
-        monitor = Win32.MonitorFromWindow(originalForeground, 0);
-        if (monitor == 0)
-        {
-            Win32.GetCursorPos(out var cursor);
-            monitor = Win32.MonitorFromPoint(cursor, 2);
-        }
-
-        ApplyTheme();
+        SetMonitor(originalForeground);
         BuildCards(session);
         Position();
-        SetCloaked(true);
-        WindowState = WindowState.Minimized;
-        Show();
-        WindowState = WindowState.Normal;
-        Position();
+        Cloak(true);
+        IsVisible = true;
+        renderFrames = 0;
+        appWindow.Show();
+        ApplyBackdrop();
+        // Keep the normal Windows restore activation path used by the previous switcher.
+        Win32.ShowWindow(Handle, 6);
+        Win32.ShowWindow(Handle, 9);
+        WindowActivation.Activate(Handle);
         UpdateSession(session);
-        awaitingFrame = true;
-        CompositionTarget.Rendering += OnFirstRender;
-    }
-
-    private void OnFirstRender(object? sender, EventArgs e)
-    {
-        CompositionTarget.Rendering -= OnFirstRender;
-        CompositionTarget.Rendering += RevealFrame;
-    }
-
-    private void RevealFrame(object? sender, EventArgs e)
-    {
-        StopFrameWait();
-        SetCloaked(false);
-    }
-
-    private void StopFrameWait()
-    {
-        if (!awaitingFrame)
-            return;
-        awaitingFrame = false;
-        CompositionTarget.Rendering -= OnFirstRender;
-        CompositionTarget.Rendering -= RevealFrame;
-    }
-
-    private void SetCloaked(bool cloaked)
-    {
-        const int DwmCloak = 13;
-        int value = cloaked ? 1 : 0;
-        Win32.DwmSetWindowAttribute(hwnd, DwmCloak, in value, sizeof(int));
+        frameTimer.Start();
     }
 
     internal void UpdateSession(SwitchSession session, bool rebuild = false)
@@ -145,261 +216,350 @@ internal partial class SwitchOverlay : Window
             BuildCards(session);
             Position();
         }
-        for (var index = 0; index < cards.Count; index++)
-            UpdateCardVisual(index, session.SelectedIndex);
-
-        var card = cards[session.SelectedIndex];
-        UpdateLayout();
-        EnsureVisible(card.Frame);
+        selectedIndex = session.SelectedIndex;
+        PaintSelection();
+        Surface.UpdateLayout();
+        var card = cards[selectedIndex].Container;
+        var point = card.TransformToVisual(Scroller).TransformPoint(new Point());
+        var horizontal = mode == SwitchMode.Apps;
+        var position = horizontal ? point.X : point.Y;
+        var extent = horizontal ? card.ActualWidth : card.ActualHeight;
+        var viewport = horizontal ? Scroller.ViewportWidth : Scroller.ViewportHeight;
+        var offset = horizontal ? Scroller.HorizontalOffset : Scroller.VerticalOffset;
+        if (position < 0)
+            offset += position - 4;
+        else if (position + extent > viewport)
+            offset += position + extent - viewport + 4;
+        Scroller.ChangeView(horizontal ? Math.Max(0, offset) : null,
+            horizontal ? null : Math.Max(0, offset), null, true);
         QueueThumbnails();
     }
 
     internal void HideSession()
     {
-        StopFrameWait();
+        IsVisible = false;
+        pressedIndex = -1;
+        frameTimer.Stop();
         ReleaseThumbnails();
-        Hide();
-        SetCloaked(false);
+        appWindow.Hide();
+        Cloak(false);
     }
 
-    private void ApplyTheme()
+    private void PresentFrame()
     {
-        var dark = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-            "AppsUseLightTheme", 1) is 0;
-        var highContrast = SystemParameters.HighContrast;
-        Surface.Background = highContrast ? SystemColors.WindowBrush : dark ? Brush(0x20252e) : Brush(0xf2f5f9);
-        Surface.BorderBrush = highContrast ? SystemColors.WindowTextBrush : dark ? Brush(0x414955) : Brush(0xd6dde6);
-        Background = Surface.Background;
-        text = highContrast ? SystemColors.WindowTextBrush : dark ? Brush(0xf1f5fb) : Brush(0x192434);
-        accent = highContrast ? SystemColors.HighlightBrush : dark ? Brush(0x72b8ff) : Brush(0x0078d4);
-        selected = highContrast ? SystemColors.WindowBrush : dark ? Brush(0x283e55) : Brush(0xe0edfb);
-        hoverBackground = highContrast ? SystemColors.HighlightBrush : dark ? Brush(0x30465f) : Brush(0xe7f2ff);
-        hoverBorder = highContrast ? SystemColors.HighlightTextBrush : dark ? Brush(0x8cc4ff) : Brush(0x9ecbf7);
-        previewBackground = highContrast ? SystemColors.ControlBrush : dark ? Brush(0x171b22) : Brush(0xe6ebf1);
+        Surface.UpdateLayout();
+        if (mode == SwitchMode.Windows)
+            RefreshThumbnails();
+        if (++renderFrames < 3)
+            return;
+        frameTimer.Stop();
+        if (IsVisible)
+            Cloak(false);
+        else
+        {
+            appWindow.Hide();
+            Cloak(false);
+        }
+    }
+
+    private void Cloak(bool enabled)
+    {
+        int value = enabled ? 1 : 0;
+        Win32.DwmSetWindowAttribute(Handle, 13, in value, sizeof(int));
     }
 
     private void BuildCards(SwitchSession session)
     {
         ReleaseThumbnails();
         cards.Clear();
-        selectedIndex = -1;
-        var appMode = mode == SwitchMode.Apps;
-        Scroller.HorizontalScrollBarVisibility = appMode ? ScrollBarVisibility.Hidden : ScrollBarVisibility.Disabled;
-        Scroller.VerticalScrollBarVisibility = appMode ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Hidden;
-        Panel deck = appMode ? new StackPanel { Orientation = Orientation.Horizontal } : new WrapPanel();
+        pressedIndex = -1;
+        MeasureAppCards(session.Options.Count);
+        Scroller.HorizontalScrollMode = mode == SwitchMode.Apps ? ScrollMode.Enabled : ScrollMode.Disabled;
+        Scroller.VerticalScrollMode = mode == SwitchMode.Apps ? ScrollMode.Disabled : ScrollMode.Enabled;
+        Panel deck = mode == SwitchMode.Apps
+            ? new StackPanel { Orientation = Orientation.Horizontal, Spacing = AppCardGap }
+            : new Canvas();
         Scroller.Content = deck;
+        var badgeScale = appCard / (AppIconMax + AppCardInset);
         foreach (var option in session.Options)
         {
-            var optionIndex = cards.Count;
+            var index = cards.Count;
             var window = option.Windows[0];
-            var (_, image) = presentation.Get(window);
-            var icon = new Image { Source = image, Width = appMode ? 45 : 42, Height = appMode ? 45 : 42 };
-            var frame = new Border { Margin = new Thickness(4), Padding = new Thickness(5),
-                BorderThickness = new Thickness(2), CornerRadius = new CornerRadius(11),
-                Background = Brushes.Transparent };
-            frame.PreviewMouseLeftButtonDown += (_, args) =>
-            {
-                args.Handled = true;
-                frame.CaptureMouse();
-                OptionPressed?.Invoke(optionIndex);
-            };
-            frame.PreviewMouseLeftButtonUp += (_, args) =>
-            {
-                if (!frame.IsMouseCaptured)
-                    return;
-                args.Handled = true;
-                frame.ReleaseMouseCapture();
-                OptionClicked?.Invoke(optionIndex);
-            };
-            frame.MouseEnter += (_, _) => UpdateCardVisual(optionIndex, selectedIndex);
-            frame.MouseLeave += (_, _) => UpdateCardVisual(optionIndex, selectedIndex);
+            var (_, source) = presentation.Get(window);
+            var icon = new Image { Source = source, Width = mode == SwitchMode.Apps ? appIcon : 42,
+                Height = mode == SwitchMode.Apps ? appIcon : 42 };
+            var container = new Grid { Background = transparent };
+            var outline = new Border { BorderThickness = new Thickness(2), CornerRadius = new CornerRadius(10),
+                Background = transparent, BorderBrush = transparent };
+            container.Children.Add(outline);
             Border? preview = null;
-            var outline = frame;
             var aspect = 16.0 / 9;
-
-            if (appMode)
+            if (mode == SwitchMode.Apps)
             {
-                icon.Width = 45;
-                icon.Height = 45;
-                frame.Width = 76;
-                frame.Height = 76;
+                container.Width = appCard;
+                container.Height = appCard;
                 var tile = new Grid();
                 tile.Children.Add(icon);
+                outline.Child = tile;
                 if (option.Windows.Count > 1)
-                {
-                    var badge = new Border
+                    tile.Children.Add(new Border
                     {
+                        Background = accent, CornerRadius = new CornerRadius(25 * badgeScale),
                         HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
-                        Margin = new Thickness(0, -2, -2, 0), Padding = new Thickness(5, 1, 5, 1),
-                        MinWidth = 20, CornerRadius = new CornerRadius(10),
-                        Background = Brush(0x006cc3), BorderBrush = Surface.Background, BorderThickness = new Thickness(1),
-                        Child = new TextBlock { Text = option.Windows.Count.ToString(), Foreground = Brushes.White,
-                            TextAlignment = TextAlignment.Center, FontSize = 12, FontWeight = FontWeights.SemiBold }
-                    };
-                    tile.Children.Add(badge);
-                }
-                frame.Child = tile;
+                        Margin = new Thickness(0, 3 * badgeScale, 3 * badgeScale, 0),
+                        Padding = new Thickness(12 * badgeScale, 3 * badgeScale, 12 * badgeScale, 3 * badgeScale),
+                        Child = new TextBlock { Text = option.Windows.Count.ToString(),
+                            FontSize = Math.Max(11, 30 * badgeScale),
+                            Foreground = new SolidColorBrush(Colors.White) }
+                    });
             }
             else
             {
-                frame.Padding = new Thickness(0);
-                frame.BorderThickness = new Thickness(0);
-                using var thumbnail = DwmThumbnails.TryRegister(hwnd, window.Handle);
-                if (thumbnail is not null && thumbnail.TryGetSize(out var size))
-                    aspect = (double)size.X / size.Y;
-                var content = new Grid();
-                content.RowDefinitions.Add(new RowDefinition());
-                content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(29) });
-                preview = new Border { Background = previewBackground, CornerRadius = new CornerRadius(5), Child = icon };
-                outline = new Border { BorderThickness = new Thickness(2), Padding = new Thickness(0),
-                    CornerRadius = new CornerRadius(9), Child = preview };
-                content.Children.Add(outline);
-                var title = new TextBlock { Text = window.Title, Foreground = text, TextTrimming = TextTrimming.CharacterEllipsis,
-                    Margin = new Thickness(3, 6, 3, 1) };
+                if (DwmThumbnails.TryRegister(Handle, window.Handle) is { } thumb)
+                {
+                    thumbnails.Add(window.Handle, thumb);
+                    if (thumb.TryGetSize(out var size))
+                        aspect = (double)size.X / size.Y;
+                }
+                container.RowDefinitions.Add(new RowDefinition { Height = new GridLength(PreviewMax + PreviewPad) });
+                container.RowDefinitions.Add(new RowDefinition { Height = new GridLength(29) });
+                outline.Padding = new Thickness(PreviewInset);
+                preview = new Border { Background = transparent,
+                    CornerRadius = new CornerRadius(7), Child = icon };
+                outline.Child = preview;
+                var title = new TextBlock { Text = window.Title, FontSize = 14, Margin = new Thickness(3, 5, 3, 0),
+                    TextTrimming = TextTrimming.CharacterEllipsis, MaxLines = 1 };
                 Grid.SetRow(title, 1);
-                content.Children.Add(title);
-                frame.Child = content;
-                ToolTipService.SetToolTip(frame, window.Title);
+                container.Children.Add(title);
+                ToolTipService.SetToolTip(container, window.Title);
             }
-
-            cards.Add(new Card(frame, outline, preview, icon, window, aspect));
-            deck.Children.Add(frame);
+            container.PointerPressed += (_, e) =>
+            {
+                if (!e.GetCurrentPoint(container).Properties.IsLeftButtonPressed)
+                    return;
+                e.Handled = true;
+                pressedIndex = index;
+                container.CapturePointer(e.Pointer);
+                OptionPressed?.Invoke(index);
+            };
+            container.PointerReleased += (_, e) =>
+            {
+                if (pressedIndex != index)
+                    return;
+                e.Handled = true;
+                pressedIndex = -1;
+                container.ReleasePointerCapture(e.Pointer);
+                OptionClicked?.Invoke(index);
+            };
+            container.PointerCanceled += (_, _) => pressedIndex = -1;
+            container.PointerEntered += (_, _) => PaintCard(index, true);
+            container.PointerExited += (_, _) => PaintCard(index, false);
+            cards.Add(new Card(container, outline, preview, icon, window, aspect));
+            deck.Children.Add(container);
         }
     }
 
-    private void UpdateCardVisual(int index, int currentSelection)
+    private void PaintSelection()
     {
-        if (index < 0 || index >= cards.Count)
-            return;
-
-        selectedIndex = currentSelection;
-        var card = cards[index];
-        var isSelected = index == currentSelection;
-        var isHovered = card.Frame.IsMouseOver;
-        card.Frame.Background = isHovered && !isSelected ? hoverBackground : Brushes.Transparent;
-        card.Outline.Background = isSelected ? selected : isHovered ? hoverBackground : Brushes.Transparent;
-        card.Outline.BorderBrush = isSelected ? accent : isHovered ? hoverBorder : Brushes.Transparent;
+        for (var i = 0; i < cards.Count; i++)
+            PaintCard(i, false);
     }
 
-    private void Position()
+    private void PaintCard(int index, bool hovered)
     {
+        var outline = cards[index].Outline;
+        outline.BorderBrush = index == selectedIndex ? accent : transparent;
+        outline.Background = index == selectedIndex ? selection : hovered ? hover : transparent;
+    }
+
+    /// <summary>
+    /// 按当前分组数量决定应用卡片与图标尺寸：默认顶到 128，一行放不下时整体等比缩小，
+    /// 缩到下限仍放不下才回退到横向滚动。
+    /// </summary>
+    private void MeasureAppCards(int count)
+    {
+        var maxWidth = Math.Max(60, workArea.Width / scale - 32);
+        var card = AppIconMax + AppCardInset;
+        if (count > 0)
+        {
+            // 面板宽度 = PanelHorizontal - AppCardGap + count * (card + AppCardGap)
+            var fit = (maxWidth - (PanelHorizontal - AppCardGap)) / count - AppCardGap;
+            card = Math.Min(card, fit);
+        }
+        appCard = Math.Floor(Math.Max(card, AppIconMin + AppCardInset));
+        appIcon = appCard - AppCardInset;
+    }
+
+    private void SetMonitor(nint foreground)
+    {
+        var monitor = Win32.MonitorFromWindow(foreground, 0);
+        if (monitor == 0)
+        {
+            Win32.GetCursorPos(out var point);
+            monitor = Win32.MonitorFromPoint(point, 2);
+        }
         var info = new Win32.MonitorInfo { Size = Marshal.SizeOf<Win32.MonitorInfo>() };
         Win32.GetMonitorInfo(monitor, ref info);
-        var scale = Win32.GetDpiForMonitor(monitor, 0, out var dpi, out _) == 0 ? dpi / 96.0 : 1.0;
-        var maxWidth = Math.Max(1, info.Work.Width / scale - 32);
-        var maxHeight = Math.Max(1, info.Work.Height / scale - 32);
-        var appMode = mode == SwitchMode.Apps;
-        if (appMode)
+        workArea = info.Work;
+        scale = Win32.GetDpiForMonitor(monitor, 0, out var dpi, out _) == 0 ? dpi / 96.0 : 1;
+    }
+
+    /// <summary>
+    /// 选出能塞进可用宽高的最大缩略图高度：从 <see cref="PreviewMax"/> 逐档下探，
+    /// 第一个不产生纵向滚动的档位胜出；全部放不下时取下限并允许滚动。
+    /// </summary>
+    private double FitPreviewHeight(double innerWidth, double availableHeight)
+    {
+        for (var preview = PreviewMax; preview > PreviewMin; preview -= 4)
         {
-            var card = cards[0].Frame;
-            Width = Math.Min(maxWidth, Surface.Padding.Left + Surface.Padding.Right + 2 +
-                cards.Count * (card.Width + card.Margin.Left + card.Margin.Right));
-            Height = Math.Min(maxHeight, Surface.Padding.Top + Surface.Padding.Bottom + 2 +
-                card.Height + card.Margin.Top + card.Margin.Bottom);
-        }
-        else
-        {
-            var available = Math.Max(19, Math.Floor(maxWidth - 38));
-            var previewHeight = 170.0;
-            foreach (var card in cards)
-                previewHeight = Math.Min(previewHeight, (available - 18) / card.AspectRatio);
-            previewHeight = Math.Max(1, Math.Floor(previewHeight));
-            var rows = 1;
             var rowWidth = 0.0;
-            var widestRow = 0.0;
+            var rows = 1.0;
+            var overflow = false;
             foreach (var card in cards)
             {
-                card.Frame.Width = Math.Min(available - 8, Math.Round(previewHeight * card.AspectRatio) + 4);
-                card.Frame.Height = previewHeight + 33;
-                var span = card.Frame.Width + 8;
-                if (rowWidth + span > available)
+                var cardWidth = Math.Round(preview * card.AspectRatio) + PreviewPad;
+                if (cardWidth > innerWidth)
+                {
+                    overflow = true;
+                    break;
+                }
+                if (rowWidth > 0 && rowWidth + cardWidth > innerWidth)
                 {
                     rows++;
                     rowWidth = 0;
                 }
-                rowWidth += span;
-                widestRow = Math.Max(widestRow, rowWidth);
+                rowWidth += cardWidth + AppCardGap;
             }
-            Width = Math.Min(maxWidth, widestRow + 40);
-            Height = Math.Min(maxHeight, 34 + rows * (previewHeight + 41));
+            if (!overflow && rows * (preview + PreviewChrome + AppCardGap) - AppCardGap <= availableHeight)
+                return preview;
         }
-        var width = (int)Math.Round(Width * scale);
-        var height = (int)Math.Round(Height * scale);
-        Win32.SetWindowPos(hwnd, 0, info.Work.Left + (info.Work.Width - width) / 2,
-            info.Work.Top + (info.Work.Height - height) / 2, width, height, 0x14);
+        return PreviewMin;
     }
 
-    private void EnsureVisible(Border frame)
+    private void Position()
     {
-        var location = frame.TranslatePoint(new Point(0, 0), Scroller);
+        var maxWidth = Math.Max(60, workArea.Width / scale - 32);
+        double width, height;
         if (mode == SwitchMode.Apps)
         {
-            if (location.X < 0)
-                Scroller.ScrollToHorizontalOffset(Scroller.HorizontalOffset + location.X - 4);
-            else if (location.X + frame.ActualWidth > Scroller.ViewportWidth)
-                Scroller.ScrollToHorizontalOffset(Scroller.HorizontalOffset + location.X + frame.ActualWidth - Scroller.ViewportWidth + 4);
+            width = Math.Min(maxWidth,
+                PanelHorizontal - AppCardGap + cards.Count * (appCard + AppCardGap));
+            height = Math.Min(workArea.Height / scale - 32, appCard + PanelVertical);
         }
-        else if (location.Y < 0)
-            Scroller.ScrollToVerticalOffset(Scroller.VerticalOffset + location.Y - 4);
-        else if (location.Y + frame.ActualHeight > Scroller.ViewportHeight)
-            Scroller.ScrollToVerticalOffset(Scroller.VerticalOffset + location.Y + frame.ActualHeight - Scroller.ViewportHeight + 4);
+        else
+        {
+            var innerWidth = maxWidth - PanelHorizontal;
+            var availableHeight = Math.Max(PreviewMin + PreviewChrome, workArea.Height / scale - 32 - PanelVertical);
+            var previewHeight = FitPreviewHeight(innerWidth, availableHeight);
+            var sizes = new double[cards.Count];
+            for (var i = 0; i < cards.Count; i++)
+                sizes[i] = Math.Round(previewHeight * cards[i].AspectRatio) + PreviewPad;
+
+            // 先按宽度折行，记录每行的起止与总宽，最后一行不能左对齐，要按最宽行居中。
+            var rows = new List<(int Start, int Count, double Width)>();
+            var rowWidth = 0.0;
+            var rowStart = 0;
+            for (var i = 0; i < cards.Count; i++)
+            {
+                if (rowWidth > 0 && rowWidth + sizes[i] > innerWidth)
+                {
+                    rows.Add((rowStart, i - rowStart, rowWidth - AppCardGap));
+                    rowStart = i;
+                    rowWidth = 0;
+                }
+                rowWidth += sizes[i] + AppCardGap;
+            }
+            if (cards.Count > 0)
+                rows.Add((rowStart, cards.Count - rowStart, rowWidth - AppCardGap));
+
+            var widestRow = rows.Count > 0 ? rows.Max(r => r.Width) : 0;
+            for (var r = 0; r < rows.Count; r++)
+            {
+                var (start, count, rowTotal) = rows[r];
+                var left = Math.Max(0, (widestRow - rowTotal) / 2);
+                var top = r * (previewHeight + PreviewChrome + AppCardGap);
+                for (var i = start; i < start + count; i++)
+                {
+                    var card = cards[i];
+                    card.Container.Width = sizes[i];
+                    card.Container.Height = previewHeight + PreviewChrome;
+                    card.Container.RowDefinitions[0].Height = new GridLength(previewHeight + PreviewPad);
+                    var glyph = Math.Clamp(Math.Round(previewHeight * 0.25), 42, 96);
+                    card.Icon.Width = glyph;
+                    card.Icon.Height = glyph;
+                    Canvas.SetLeft(card.Container, left);
+                    Canvas.SetTop(card.Container, top);
+                    left += sizes[i] + AppCardGap;
+                }
+            }
+            var canvas = (Canvas)Scroller.Content;
+            canvas.Width = widestRow;
+            canvas.Height = rows.Count * (previewHeight + PreviewChrome + AppCardGap) - AppCardGap;
+            width = Math.Min(maxWidth, PanelHorizontal + widestRow);
+            height = Math.Min(availableHeight + PanelVertical, canvas.Height + PanelVertical);
+        }
+        Surface.Width = width;
+        Surface.Height = height;
+        int pixelsWide = (int)Math.Ceiling(width * scale), pixelsHigh = (int)Math.Ceiling(height * scale);
+        appWindow.MoveAndResize(new RectInt32(workArea.Left + (workArea.Width - pixelsWide) / 2,
+            workArea.Top + (workArea.Height - pixelsHigh) / 2, pixelsWide, pixelsHigh));
     }
 
     private void QueueThumbnails()
     {
-        if (refreshQueued || mode != SwitchMode.Windows)
+        if (disposed || refreshQueued || mode != SwitchMode.Windows)
             return;
         refreshQueued = true;
-        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+        DispatcherQueue.TryEnqueue(() =>
         {
             refreshQueued = false;
             if (IsVisible && mode == SwitchMode.Windows)
                 RefreshThumbnails();
-        }));
+        });
     }
 
     private void RefreshThumbnails()
     {
-        var client = new Win32.Point();
-        Win32.ClientToScreen(hwnd, ref client);
-        var viewport = ClientBounds(Scroller, client);
+        if (Scroller.XamlRoot is null)
+            return;
+        var viewport = ClientBounds(Scroller);
         foreach (var card in cards)
         {
-            var rect = ClientBounds(card.Preview!, client);
-            var window = card.Window.Handle;
-            if (rect.Width > 0 && rect.Height > 0 && rect.Right > viewport.Left && rect.Left < viewport.Right &&
-                rect.Bottom > viewport.Top && rect.Top < viewport.Bottom)
+            if (card.Preview is null)
+                continue;
+            var rect = ClientBounds(card.Preview);
+            var visible = rect.Right > viewport.Left && rect.Left < viewport.Right &&
+                rect.Bottom > viewport.Top && rect.Top < viewport.Bottom;
+            if (visible)
             {
-                if (!thumbnails.TryGetValue(window, out var thumbnail) &&
-                    (thumbnail = DwmThumbnails.TryRegister(hwnd, window)) is not null)
-                    thumbnails.Add(window, thumbnail);
-                if (thumbnail?.Draw(rect, viewport) == true)
+                if (!thumbnails.TryGetValue(card.Window.Handle, out var thumb) &&
+                    (thumb = DwmThumbnails.TryRegister(Handle, card.Window.Handle)) is not null)
+                    thumbnails.Add(card.Window.Handle, thumb);
+                if (thumb?.Draw(rect, viewport) == true)
                 {
-                    card.Icon.Visibility = Visibility.Hidden;
+                    card.Icon.Visibility = Visibility.Collapsed;
                     continue;
                 }
             }
-
-            if (thumbnails.Remove(window, out var unused))
-                unused.Dispose();
+            if (thumbnails.Remove(card.Window.Handle, out var hidden))
+                hidden.Dispose();
             card.Icon.Visibility = Visibility.Visible;
         }
     }
 
-    private static Win32.Rect ClientBounds(FrameworkElement element, Win32.Point client)
+    private Win32.Rect ClientBounds(FrameworkElement element)
     {
-        var start = element.PointToScreen(new Point(0, 0));
-        var end = element.PointToScreen(new Point(element.ActualWidth, element.ActualHeight));
-        return new Win32.Rect((int)start.X - client.X, (int)start.Y - client.Y,
-            (int)end.X - client.X, (int)end.Y - client.Y);
+        var rect = element.TransformToVisual(Surface).TransformBounds(
+            new Rect(0, 0, element.ActualWidth, element.ActualHeight));
+        var dpi = Surface.XamlRoot.RasterizationScale;
+        return new Win32.Rect((int)Math.Round(rect.Left * dpi), (int)Math.Round(rect.Top * dpi),
+            (int)Math.Round(rect.Right * dpi), (int)Math.Round(rect.Bottom * dpi));
     }
 
     private void ReleaseThumbnails()
     {
-        foreach (var thumbnail in thumbnails.Values)
-            thumbnail.Dispose();
+        foreach (var thumb in thumbnails.Values)
+            thumb.Dispose();
         thumbnails.Clear();
     }
-
-    private static SolidColorBrush Brush(uint rgb) => new(Color.FromRgb((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb));
 }

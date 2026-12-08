@@ -28,6 +28,8 @@ internal sealed class KeyboardHook : IDisposable
     private nint hook;
     private bool leftAlt;
     private bool rightAlt;
+    private bool physicalLeftAlt;
+    private bool physicalRightAlt;
     private bool capturedTab;
     private bool capturedBacktick;
     private bool capturedEscape;
@@ -73,10 +75,25 @@ internal sealed class KeyboardHook : IDisposable
         var key = Marshal.ReadInt32(data);
         var flags = Marshal.ReadInt32(data, 8);
         var keyUp = (flags & 0x80) != 0;
+        if (key is LeftAlt or RightAlt && !keyUp)
+        {
+            if (key == LeftAlt)
+                physicalLeftAlt |= (flags & 0x10) == 0;
+            else
+                physicalRightAlt |= (flags & 0x10) == 0;
+        }
         // Input utilities may release Alt synthetically before forwarding a mouse click.
         // Keep the physical hold active until its real release arrives.
-        if (key is LeftAlt or RightAlt && keyUp && (flags & 0x10) != 0 && mode is not null)
+        if (key is LeftAlt or RightAlt && keyUp && (flags & 0x10) != 0 && mode is not null &&
+            (key == LeftAlt ? physicalLeftAlt : physicalRightAlt))
             return CallNextHookEx(hook, code, message, data);
+        if (key is LeftAlt or RightAlt && keyUp)
+        {
+            if (key == LeftAlt)
+                physicalLeftAlt = false;
+            else
+                physicalRightAlt = false;
+        }
         return Handle(key, keyUp) ? 1 : CallNextHookEx(hook, code, message, data);
     }
 
