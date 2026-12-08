@@ -18,6 +18,7 @@ internal sealed class SwitchCoordinator : IDisposable
     private WindowRef? activationTarget;
     private nint originalForeground;
     private bool started;
+    private volatile bool active;
 
     internal SwitchCoordinator(WindowCatalog catalog, SwitchOverlay overlay, Action<string> showMessage)
     {
@@ -27,6 +28,7 @@ internal sealed class SwitchCoordinator : IDisposable
         catalog.WindowsChanged += UpdateWindows;
         catalog.ForegroundChanged += DrainInputs;
         overlay.OptionClicked += CommitSelection;
+        overlay.OptionPressed += SelectOption;
         activationCheck = new DispatcherTimer(DispatcherPriority.Background, overlay.Dispatcher)
         {
             Interval = TimeSpan.FromMilliseconds(180)
@@ -34,10 +36,20 @@ internal sealed class SwitchCoordinator : IDisposable
         activationCheck.Tick += (_, _) => FinishActivation();
     }
 
+    internal bool IsActive => active && session is not null;
+
     internal void Handle(SwitchInput input)
     {
         inputs.Enqueue(input);
         DrainInputs();
+    }
+
+    internal void Scroll(int delta)
+    {
+        if (delta == 0 || session is not { Selected: not null } current || !overlay.IsVisible)
+            return;
+        current.Move(delta > 0);
+        overlay.UpdateSession(current);
     }
 
     private void DrainInputs()
@@ -107,16 +119,26 @@ internal sealed class SwitchCoordinator : IDisposable
         originalForeground = snapshot.ForegroundHandle;
         session = SwitchSession.Start(input.Mode, snapshot, input.Reverse);
         if (session is { } opened)
+        {
+            active = true;
             overlay.ShowSession(opened, originalForeground);
+        }
     }
 
-    private void CommitSelection(int index)
+    private void SelectOption(int index)
     {
         if (session is not { } current || !current.Select(index))
             return;
 
         if (overlay.IsVisible)
             overlay.UpdateSession(current);
+    }
+
+    private void CommitSelection(int index)
+    {
+        if (session is null)
+            return;
+        SelectOption(index);
         CommitCurrent();
     }
 
@@ -152,6 +174,7 @@ internal sealed class SwitchCoordinator : IDisposable
     {
         started = false;
         session = null;
+        active = false;
         if (overlay.IsVisible)
             overlay.HideSession();
     }
@@ -196,5 +219,6 @@ internal sealed class SwitchCoordinator : IDisposable
         catalog.WindowsChanged -= UpdateWindows;
         catalog.ForegroundChanged -= DrainInputs;
         overlay.OptionClicked -= CommitSelection;
+        overlay.OptionPressed -= SelectOption;
     }
 }

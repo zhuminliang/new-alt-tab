@@ -15,6 +15,7 @@ public partial class App : Application
 {
     private Mutex? instance;
     private KeyboardHook? keyboard;
+    private MouseHook? mouse;
     private WindowCatalog? catalog;
     private SwitchCoordinator? switching;
     private TrayMenu? tray;
@@ -44,11 +45,24 @@ public partial class App : Application
         {
             MessageBox.Show($"无法启用切换快捷键。{error.Message}", "New Alt+Tab");
             Shutdown(1);
+            return;
+        }
+
+        mouse = new MouseHook();
+        try
+        {
+            mouse.Start(() => switching.IsActive, delta => Dispatcher.BeginInvoke(DispatcherPriority.Input,
+                new Action(() => switching.Scroll(delta))));
+        }
+        catch (Win32Exception)
+        {
+            // 滚轮切换是附加能力，钩子失败不影响键盘切换。
         }
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
+        mouse?.Dispose();
         keyboard?.Dispose();
         switching?.Dispose();
         catalog?.Dispose();

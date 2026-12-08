@@ -59,7 +59,7 @@ public sealed class SwitchSession
             return;
 
         direction = reverse ? -1 : 1;
-        SelectedIndex = Math.Clamp(SelectedIndex + direction, 0, options.Count - 1);
+        SelectedIndex = Offset(SelectedIndex);
     }
 
     public bool Select(int index)

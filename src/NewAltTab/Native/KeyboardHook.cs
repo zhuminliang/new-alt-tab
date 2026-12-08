@@ -71,7 +71,12 @@ internal sealed class KeyboardHook : IDisposable
             return CallNextHookEx(hook, code, message, data);
 
         var key = Marshal.ReadInt32(data);
-        var keyUp = (Marshal.ReadInt32(data, 8) & 0x80) != 0;
+        var flags = Marshal.ReadInt32(data, 8);
+        var keyUp = (flags & 0x80) != 0;
+        // Input utilities may release Alt synthetically before forwarding a mouse click.
+        // Keep the physical hold active until its real release arrives.
+        if (key is LeftAlt or RightAlt && keyUp && (flags & 0x10) != 0 && mode is not null)
+            return CallNextHookEx(hook, code, message, data);
         return Handle(key, keyUp) ? 1 : CallNextHookEx(hook, code, message, data);
     }
 

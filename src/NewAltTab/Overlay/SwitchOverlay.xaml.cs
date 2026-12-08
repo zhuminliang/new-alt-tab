@@ -29,6 +29,7 @@ internal partial class SwitchOverlay : Window
     private Brush text = Brushes.Black;
     private Brush accent = Brushes.DodgerBlue;
     private Brush selected = Brushes.LightBlue;
+    private Brush hoverBackground = Brushes.LightBlue;
     private Brush hoverBorder = Brushes.Gray;
     private Brush previewBackground = Brushes.LightGray;
     private bool refreshQueued;
@@ -36,6 +37,7 @@ internal partial class SwitchOverlay : Window
     private int selectedIndex = -1;
 
     internal event Action<int>? OptionClicked;
+    internal event Action<int>? OptionPressed;
 
     internal SwitchOverlay()
     {
@@ -171,7 +173,8 @@ internal partial class SwitchOverlay : Window
         text = highContrast ? SystemColors.WindowTextBrush : dark ? Brush(0xf1f5fb) : Brush(0x192434);
         accent = highContrast ? SystemColors.HighlightBrush : dark ? Brush(0x72b8ff) : Brush(0x0078d4);
         selected = highContrast ? SystemColors.WindowBrush : dark ? Brush(0x283e55) : Brush(0xe0edfb);
-        hoverBorder = highContrast ? SystemColors.GrayTextBrush : Brush(0x8a8f98);
+        hoverBackground = highContrast ? SystemColors.HighlightBrush : dark ? Brush(0x30465f) : Brush(0xe7f2ff);
+        hoverBorder = highContrast ? SystemColors.HighlightTextBrush : dark ? Brush(0x8cc4ff) : Brush(0x9ecbf7);
         previewBackground = highContrast ? SystemColors.ControlBrush : dark ? Brush(0x171b22) : Brush(0xe6ebf1);
     }
 
@@ -190,13 +193,22 @@ internal partial class SwitchOverlay : Window
             var optionIndex = cards.Count;
             var window = option.Windows[0];
             var (_, image) = presentation.Get(window);
-            var icon = new Image { Source = image, Width = appMode ? 58 : 42, Height = appMode ? 58 : 42 };
-            var frame = new SmoothBorder { Margin = new Thickness(4), Padding = new Thickness(5),
+            var icon = new Image { Source = image, Width = appMode ? 45 : 42, Height = appMode ? 45 : 42 };
+            var frame = new Border { Margin = new Thickness(4), Padding = new Thickness(5),
                 BorderThickness = new Thickness(2), CornerRadius = new CornerRadius(11),
                 Background = Brushes.Transparent };
-            frame.MouseLeftButtonUp += (_, args) =>
+            frame.PreviewMouseLeftButtonDown += (_, args) =>
             {
                 args.Handled = true;
+                frame.CaptureMouse();
+                OptionPressed?.Invoke(optionIndex);
+            };
+            frame.PreviewMouseLeftButtonUp += (_, args) =>
+            {
+                if (!frame.IsMouseCaptured)
+                    return;
+                args.Handled = true;
+                frame.ReleaseMouseCapture();
                 OptionClicked?.Invoke(optionIndex);
             };
             frame.MouseEnter += (_, _) => UpdateCardVisual(optionIndex, selectedIndex);
@@ -207,8 +219,10 @@ internal partial class SwitchOverlay : Window
 
             if (appMode)
             {
-                frame.Width = 84;
-                frame.Height = 84;
+                icon.Width = 45;
+                icon.Height = 45;
+                frame.Width = 76;
+                frame.Height = 76;
                 var tile = new Grid();
                 tile.Children.Add(icon);
                 if (option.Windows.Count > 1)
@@ -237,7 +251,7 @@ internal partial class SwitchOverlay : Window
                 content.RowDefinitions.Add(new RowDefinition());
                 content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(29) });
                 preview = new Border { Background = previewBackground, CornerRadius = new CornerRadius(5), Child = icon };
-                outline = new SmoothBorder { BorderThickness = new Thickness(2), Padding = new Thickness(3),
+                outline = new Border { BorderThickness = new Thickness(2), Padding = new Thickness(0),
                     CornerRadius = new CornerRadius(9), Child = preview };
                 content.Children.Add(outline);
                 var title = new TextBlock { Text = window.Title, Foreground = text, TextTrimming = TextTrimming.CharacterEllipsis,
@@ -261,8 +275,10 @@ internal partial class SwitchOverlay : Window
         selectedIndex = currentSelection;
         var card = cards[index];
         var isSelected = index == currentSelection;
-        card.Outline.Background = isSelected ? selected : Brushes.Transparent;
-        card.Outline.BorderBrush = isSelected ? accent : card.Frame.IsMouseOver ? hoverBorder : Brushes.Transparent;
+        var isHovered = card.Frame.IsMouseOver;
+        card.Frame.Background = isHovered && !isSelected ? hoverBackground : Brushes.Transparent;
+        card.Outline.Background = isSelected ? selected : isHovered ? hoverBackground : Brushes.Transparent;
+        card.Outline.BorderBrush = isSelected ? accent : isHovered ? hoverBorder : Brushes.Transparent;
     }
 
     private void Position()
@@ -275,13 +291,16 @@ internal partial class SwitchOverlay : Window
         var appMode = mode == SwitchMode.Apps;
         if (appMode)
         {
-            Width = Math.Min(maxWidth, 38 + cards.Count * 92);
-            Height = Math.Min(maxHeight, 126);
+            var card = cards[0].Frame;
+            Width = Math.Min(maxWidth, Surface.Padding.Left + Surface.Padding.Right + 2 +
+                cards.Count * (card.Width + card.Margin.Left + card.Margin.Right));
+            Height = Math.Min(maxHeight, Surface.Padding.Top + Surface.Padding.Bottom + 2 +
+                card.Height + card.Margin.Top + card.Margin.Bottom);
         }
         else
         {
             var available = Math.Max(19, Math.Floor(maxWidth - 38));
-            var previewHeight = 127.0;
+            var previewHeight = 170.0;
             foreach (var card in cards)
                 previewHeight = Math.Min(previewHeight, (available - 18) / card.AspectRatio);
             previewHeight = Math.Max(1, Math.Floor(previewHeight));
@@ -290,8 +309,8 @@ internal partial class SwitchOverlay : Window
             var widestRow = 0.0;
             foreach (var card in cards)
             {
-                card.Frame.Width = Math.Min(available - 8, Math.Round(previewHeight * card.AspectRatio) + 10);
-                card.Frame.Height = previewHeight + 39;
+                card.Frame.Width = Math.Min(available - 8, Math.Round(previewHeight * card.AspectRatio) + 4);
+                card.Frame.Height = previewHeight + 33;
                 var span = card.Frame.Width + 8;
                 if (rowWidth + span > available)
                 {
@@ -302,7 +321,7 @@ internal partial class SwitchOverlay : Window
                 widestRow = Math.Max(widestRow, rowWidth);
             }
             Width = Math.Min(maxWidth, widestRow + 40);
-            Height = Math.Min(maxHeight, 34 + rows * (previewHeight + 47));
+            Height = Math.Min(maxHeight, 34 + rows * (previewHeight + 41));
         }
         var width = (int)Math.Round(Width * scale);
         var height = (int)Math.Round(Height * scale);
