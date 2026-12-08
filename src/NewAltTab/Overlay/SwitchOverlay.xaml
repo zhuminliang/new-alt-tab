@@ -1,0 +1,15 @@
+<Window x:Class="NewAltTab.Overlay.SwitchOverlay"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:ClassModifier="internal"
+        Title="New Alt+Tab"
+        WindowStyle="None" ResizeMode="NoResize"
+        ShowInTaskbar="False" Topmost="True"
+        FontFamily="Segoe UI Variable Text" FontSize="14"
+        UseLayoutRounding="True" SnapsToDevicePixels="True">
+    <Border x:Name="Surface" Padding="18,16" BorderThickness="1" CornerRadius="10">
+        <ScrollViewer x:Name="Scroller" Focusable="False"
+                      HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Disabled"
+                      HorizontalContentAlignment="Center" VerticalContentAlignment="Center" />
+    </Border>
+</Window>

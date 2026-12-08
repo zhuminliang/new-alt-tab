@@ -1,0 +1,191 @@
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Threading;
+using NewAltTab.Switching;
+
+namespace NewAltTab.Native;
+
+internal enum SwitchInputKind { Trigger, Move, Cancel, End }
+internal readonly record struct SwitchInput(SwitchMode Mode, SwitchInputKind Kind, bool Reverse = false);
+
+internal sealed class KeyboardHook : IDisposable
+{
+    private const int Tab = 0x09;
+    private const int Backtick = 0xC0;
+    private const int Escape = 0x1b;
+    private const int LeftAlt = 0xa4;
+    private const int RightAlt = 0xa5;
+    private const int J = 0x4a;
+    private const int K = 0x4b;
+
+    private readonly HookProc callback;
+    private readonly ManualResetEventSlim ready = new();
+    private Action<SwitchInput> onInput = null!;
+    private Thread? thread;
+    private uint threadId;
+    private int startupError;
+    private nint hook;
+    private bool leftAlt;
+    private bool rightAlt;
+    private bool capturedTab;
+    private bool capturedBacktick;
+    private bool capturedEscape;
+    private bool capturedJ;
+    private bool capturedK;
+    private bool cancelled;
+    private SwitchMode? mode;
+
+    internal KeyboardHook() => callback = OnKey;
+
+    internal void Start(Action<SwitchInput> onInput)
+    {
+        this.onInput = onInput;
+        thread = new Thread(Run) { IsBackground = true, Name = "Keyboard hook" };
+        thread.Start();
+        ready.Wait();
+        if (startupError != 0)
+            throw new Win32Exception(startupError);
+    }
+
+    private void Run()
+    {
+        threadId = Win32.GetCurrentThreadId();
+        PeekMessage(out _, 0, 0, 0, 0);
+        hook = SetWindowsHookEx(13, callback, GetModuleHandle(null), 0);
+        if (hook == 0)
+            startupError = Marshal.GetLastWin32Error();
+        ready.Set();
+        if (hook == 0)
+            return;
+
+        while (GetMessage(out var message, 0, 0, 0) > 0)
+            DispatchMessage(in message);
+        UnhookWindowsHookEx(hook);
+        hook = 0;
+    }
+
+    private nint OnKey(int code, nint message, nint data)
+    {
+        if (code < 0)
+            return CallNextHookEx(hook, code, message, data);
+
+        var key = Marshal.ReadInt32(data);
+        var keyUp = (Marshal.ReadInt32(data, 8) & 0x80) != 0;
+        return Handle(key, keyUp) ? 1 : CallNextHookEx(hook, code, message, data);
+    }
+
+    private bool Handle(int key, bool keyUp)
+    {
+        if (key is LeftAlt or RightAlt)
+        {
+            if (key == LeftAlt)
+                leftAlt = !keyUp;
+            else
+                rightAlt = !keyUp;
+
+            if (!leftAlt && !rightAlt && mode is { } active)
+            {
+                onInput(new SwitchInput(active, SwitchInputKind.End));
+                mode = null;
+                cancelled = false;
+            }
+            return false;
+        }
+
+        if (key is Tab or Backtick)
+        {
+            ref var captured = ref (key == Tab ? ref capturedTab : ref capturedBacktick);
+            if (keyUp)
+            {
+                var handled = captured;
+                captured = false;
+                return handled;
+            }
+
+            if (!leftAlt && !rightAlt)
+                return captured;
+            // AltGr arrives as Ctrl+right Alt on layouts that use it.
+            if (mode is null && (Win32.GetAsyncKeyState(0x11) & 0x8000) != 0)
+                return captured;
+
+            captured = true;
+            var trigger = key == Tab ? SwitchMode.Apps : SwitchMode.Windows;
+            mode ??= trigger;
+            if (!cancelled && mode == trigger)
+                onInput(new SwitchInput(trigger, SwitchInputKind.Trigger, (Win32.GetAsyncKeyState(0x10) & 0x8000) != 0));
+            return true;
+        }
+
+        if (key is J or K)
+        {
+            ref var captured = ref (key == J ? ref capturedJ : ref capturedK);
+            if (keyUp)
+            {
+                var handled = captured;
+                captured = false;
+                return handled;
+            }
+
+            if (mode is not { } navigationMode || cancelled)
+                return captured;
+
+            captured = true;
+            onInput(new SwitchInput(navigationMode, SwitchInputKind.Move, key == J));
+            return true;
+        }
+
+        if (key != Escape)
+            return false;
+        if (keyUp)
+        {
+            var handled = capturedEscape;
+            capturedEscape = false;
+            return handled;
+        }
+        if (mode is not { } current)
+            return capturedEscape;
+
+        if (!cancelled)
+            onInput(new SwitchInput(current, SwitchInputKind.Cancel));
+        cancelled = true;
+        capturedEscape = true;
+        return true;
+    }
+
+    public void Dispose()
+    {
+        if (hook != 0)
+            PostThreadMessage(threadId, 0x12, 0, 0);
+        thread?.Join();
+        ready.Dispose();
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Message
+    {
+        public nint Window;
+        public uint Id;
+        public nuint WParam;
+        public nint LParam;
+        public uint Time;
+        public Win32.Point Position;
+        public uint Private;
+    }
+
+    private delegate nint HookProc(int code, nint message, nint data);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowsHookExW", SetLastError = true)]
+    private static extern nint SetWindowsHookEx(int type, HookProc callback, nint module, uint thread);
+    [DllImport("user32.dll")] private static extern nint CallNextHookEx(nint hook, int code, nint message, nint data);
+    [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(nint hook);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern nint GetModuleHandle(string? name);
+    [DllImport("user32.dll", EntryPoint = "PeekMessageW")]
+    private static extern bool PeekMessage(out Message message, nint hwnd, uint first, uint last, uint remove);
+    [DllImport("user32.dll", EntryPoint = "GetMessageW")]
+    private static extern int GetMessage(out Message message, nint hwnd, uint first, uint last);
+    [DllImport("user32.dll", EntryPoint = "DispatchMessageW")]
+    private static extern nint DispatchMessage(in Message message);
+    [DllImport("user32.dll", EntryPoint = "PostThreadMessageW")]
+    private static extern bool PostThreadMessage(uint thread, uint message, nuint wParam, nint lParam);
+}
