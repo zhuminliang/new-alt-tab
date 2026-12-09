@@ -309,16 +309,24 @@ public sealed partial class SwitchOverlay : Window
                 tile.Children.Add(icon);
                 outline.Child = tile;
                 if (option.Windows.Count > 1)
+                {
+                    var badge = 22 * badgeScale;
                     tile.Children.Add(new Border
                     {
-                        Background = accent, CornerRadius = new CornerRadius(25 * badgeScale),
+                        Width = badge, Height = badge,
+                        Background = accent, CornerRadius = new CornerRadius(badge / 2),
                         HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
-                        Margin = new Thickness(0, 3 * badgeScale, 3 * badgeScale, 0),
-                        Padding = new Thickness(12 * badgeScale, 3 * badgeScale, 12 * badgeScale, 3 * badgeScale),
-                        Child = new TextBlock { Text = option.Windows.Count.ToString(),
-                            FontSize = Math.Max(11, 30 * badgeScale),
-                            Foreground = new SolidColorBrush(Colors.White) }
+                        Margin = new Thickness(0, 2 * badgeScale, 2 * badgeScale, 0),
+                        Child = new TextBlock
+                        {
+                            Text = option.Windows.Count.ToString(),
+                            FontSize = Math.Max(9, 12 * badgeScale),
+                            Foreground = new SolidColorBrush(Colors.White),
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center
+                        }
                     });
+                }
                 // 应用名只在选中项出现，位置在图标正下方的中线上；行高固定，切换时不跳动。
                 // 宽度上限让长名字省略在面板内边距之内，而不是溢出面板外面。
                 label = new TextBlock
