@@ -68,6 +68,7 @@ internal static class Win32
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     internal static extern bool GetMonitorInfo(nint monitor, ref MonitorInfo info);
     [DllImport("user32.dll")] internal static extern bool ClientToScreen(nint hwnd, ref Point point);
+    [DllImport("user32.dll")] internal static extern bool GetWindowRect(nint hwnd, out Rect rect);
     [DllImport("user32.dll")]
     internal static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int width, int height, uint flags);
 

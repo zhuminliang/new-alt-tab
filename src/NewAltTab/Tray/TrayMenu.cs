@@ -8,8 +8,6 @@ namespace NewAltTab.Tray;
 
 internal sealed class TrayMenu : IDisposable
 {
-    private static readonly int[] OpacityLevels = [100, 80, 60, 40, 20];
-
     private readonly nint hwnd;
     private readonly Action exit;
     private readonly SwitchOverlay overlay;
@@ -56,7 +54,7 @@ internal sealed class TrayMenu : IDisposable
         try
         {
             AppendMenu(menu, StartupRegistration.IsEnabled() ? 8u : 0u, 1, "开机自启动");
-            foreach (var level in OpacityLevels)
+            foreach (var level in OpacityPreference.Levels)
                 AppendMenu(opacityMenu, overlay.Opacity == level ? 8u : 0u, (nuint)level, $"{level}%");
             AppendMenu(menu, 0x10, (nuint)opacityMenu, "透明度");
             AppendMenu(menu, 0, 2, "退出");
@@ -69,7 +67,7 @@ internal sealed class TrayMenu : IDisposable
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
                 { ShowMessage("无法更新开机自启动设置。"); }
             }
-            else if (Array.IndexOf(OpacityLevels, command) >= 0)
+            else if (OpacityPreference.Levels.Contains(command))
             {
                 SetOpacity(command);
             }
@@ -89,6 +87,9 @@ internal sealed class TrayMenu : IDisposable
             return;
         }
         overlay.SetOpacity(level);
+        try { OpacityPreference.Save(level); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        { ShowMessage("透明度已应用，但无法保存到本地。"); }
     }
 
     private static bool TransparencyEnabled()

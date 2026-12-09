@@ -21,7 +21,10 @@ internal sealed class AppPresentation
         var isAppId = window.Identity.StartsWith("app:", StringComparison.Ordinal);
         var registered = isAppId ? RegisteredApp(window.Identity[4..]) : null;
         var executable = window.Executable;
-        var name = registered?.Name ?? (isAppId || executable is null ? window.Title : ProgramName(executable));
+        // 便携版应用可能有 AUMID，却没有在 AppsFolder 注册。此时仍可从可执行文件取应用名。
+        var name = registered?.Name;
+        if (string.IsNullOrWhiteSpace(name))
+            name = executable is null ? "未知应用" : ProgramName(executable);
         var icon = isAppId
             ? registered?.Icon ?? WindowIcon(window.Handle) ?? ProgramIcon(executable)
             : ProgramIcon(executable) ?? WindowIcon(window.Handle);

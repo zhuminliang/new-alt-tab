@@ -24,14 +24,16 @@ namespace NewAltTab.Overlay;
 public sealed partial class SwitchOverlay : Window
 {
     private sealed record Card(Grid Container, Border Outline, Border? Preview, Image Icon,
-        WindowRef Window, double AspectRatio);
+        WindowRef Window, double AspectRatio, TextBlock? Label);
 
-    // 应用卡片的自适应尺寸：图标最大 128，数量多时整体等比缩小以始终铺满一行。
-    private const double AppIconMax = 90;
+    // 应用卡片的自适应尺寸：图标最大 64，数量多时整体等比缩小以始终铺满一行。
+    private const double AppIconMax = 64;
     private const double AppIconMin = 24;
     private const double AppCardInset = 26;   // 卡片比图标大出来的部分（描边 + 留白）
     private const double AppCardGap = 8;      // 卡片间距
-    private const double PanelHorizontal = 38; // Surface 左右内边距 + 边框
+    private const double AppNameHeight = 26;  // 图标下方放应用名的固定行高（只在选中项显示文字）
+    private const double AppNameGap = 2;      // 应用名与图标之间的间距
+    private const double PanelHorizontal = 46; // Surface 左右内边距 + 边框
     private const double PanelVertical = 34;   // Surface 上下内边距 + 边框
 
     // 窗口缩略图：单张最大高度 240，按可用空间尽量取大，放不下再逐档缩小。
@@ -50,6 +52,8 @@ public sealed partial class SwitchOverlay : Window
     private readonly SolidColorBrush accent = new(ColorHelper.FromArgb(255, 0, 120, 212));
     private readonly SolidColorBrush selection = new(ColorHelper.FromArgb(28, 0, 120, 212));
     private readonly SolidColorBrush hover = new(ColorHelper.FromArgb(20, 128, 128, 128));
+    private readonly SolidColorBrush labelOnLight = new(ColorHelper.FromArgb(255, 32, 32, 32));
+    private readonly SolidColorBrush labelOnDark = new(Colors.White);
     private readonly DispatcherTimer frameTimer = new() { Interval = TimeSpan.FromMilliseconds(16) };
     private readonly AppWindow appWindow;
     private DesktopAcrylicController? acrylic;
@@ -285,7 +289,7 @@ public sealed partial class SwitchOverlay : Window
         {
             var index = cards.Count;
             var window = option.Windows[0];
-            var (_, source) = presentation.Get(window);
+            var (name, source) = presentation.Get(window);
             var icon = new Image { Source = source, Width = mode == SwitchMode.Apps ? appIcon : 42,
                 Height = mode == SwitchMode.Apps ? appIcon : 42 };
             var container = new Grid { Background = transparent };
@@ -293,11 +297,14 @@ public sealed partial class SwitchOverlay : Window
                 Background = transparent, BorderBrush = transparent };
             container.Children.Add(outline);
             Border? preview = null;
+            TextBlock? label = null;
             var aspect = 16.0 / 9;
             if (mode == SwitchMode.Apps)
             {
                 container.Width = appCard;
-                container.Height = appCard;
+                container.Height = appCard + AppNameHeight;
+                container.RowDefinitions.Add(new RowDefinition { Height = new GridLength(appCard) });
+                container.RowDefinitions.Add(new RowDefinition { Height = new GridLength(AppNameHeight) });
                 var tile = new Grid();
                 tile.Children.Add(icon);
                 outline.Child = tile;
@@ -312,6 +319,18 @@ public sealed partial class SwitchOverlay : Window
                             FontSize = Math.Max(11, 30 * badgeScale),
                             Foreground = new SolidColorBrush(Colors.White) }
                     });
+                // 应用名只在选中项出现，位置在图标正下方的中线上；行高固定，切换时不跳动。
+                // 宽度上限让长名字省略在面板内边距之内，而不是溢出面板外面。
+                label = new TextBlock
+                {
+                    Text = name, FontSize = 15, MaxLines = 1,
+                    HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                    TextAlignment = TextAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis,
+                    MaxWidth = appCard + 40, Margin = new Thickness(0, AppNameGap, 0, 0),
+                    Visibility = Visibility.Collapsed
+                };
+                Grid.SetRow(label, 1);
+                container.Children.Add(label);
             }
             else
             {
@@ -354,7 +373,7 @@ public sealed partial class SwitchOverlay : Window
             container.PointerCanceled += (_, _) => pressedIndex = -1;
             container.PointerEntered += (_, _) => PaintCard(index, true);
             container.PointerExited += (_, _) => PaintCard(index, false);
-            cards.Add(new Card(container, outline, preview, icon, window, aspect));
+            cards.Add(new Card(container, outline, preview, icon, window, aspect, label));
             deck.Children.Add(container);
         }
     }
@@ -367,13 +386,17 @@ public sealed partial class SwitchOverlay : Window
 
     private void PaintCard(int index, bool hovered)
     {
-        var outline = cards[index].Outline;
-        outline.BorderBrush = index == selectedIndex ? accent : transparent;
-        outline.Background = index == selectedIndex ? selection : hovered ? hover : transparent;
+        var card = cards[index];
+        card.Outline.BorderBrush = index == selectedIndex ? accent : transparent;
+        card.Outline.Background = index == selectedIndex ? selection : hovered ? hover : transparent;
+        if (card.Label is not { } label)
+            return;
+        label.Visibility = index == selectedIndex ? Visibility.Visible : Visibility.Collapsed;
+        label.Foreground = Surface.ActualTheme == ElementTheme.Dark ? labelOnDark : labelOnLight;
     }
 
     /// <summary>
-    /// 按当前分组数量决定应用卡片与图标尺寸：默认顶到 128，一行放不下时整体等比缩小，
+    /// 按当前分组数量决定应用卡片与图标尺寸：默认顶到 64，一行放不下时整体等比缩小，
     /// 缩到下限仍放不下才回退到横向滚动。
     /// </summary>
     private void MeasureAppCards(int count)
@@ -444,7 +467,7 @@ public sealed partial class SwitchOverlay : Window
         {
             width = Math.Min(maxWidth,
                 PanelHorizontal - AppCardGap + cards.Count * (appCard + AppCardGap));
-            height = Math.Min(workArea.Height / scale - 32, appCard + PanelVertical);
+            height = Math.Min(workArea.Height / scale - 32, appCard + AppNameHeight + PanelVertical);
         }
         else
         {
@@ -520,14 +543,22 @@ public sealed partial class SwitchOverlay : Window
 
     private void RefreshThumbnails()
     {
-        if (Scroller.XamlRoot is null)
+        if (Surface.XamlRoot is not { } root)
             return;
-        var viewport = ClientBounds(Scroller);
+        var scale = root.RasterizationScale;
+        // XAML 以客户区左上角为原点，DWM 目标矩形以外窗左上角为原点。
+        // 即使面板无标题栏、不可缩放，两者也可能有偏移。每次刷新读取一次，
+        // 视口和所有卡片共用这个像素偏移，避免滚动裁切和缩略图位置不一致。
+        var clientOrigin = new Win32.Point();
+        var offset = Win32.GetWindowRect(Handle, out var window) && Win32.ClientToScreen(Handle, ref clientOrigin)
+            ? new Win32.Point(clientOrigin.X - window.Left, clientOrigin.Y - window.Top)
+            : default;
+        var viewport = ThumbnailBounds(Scroller, scale, offset);
         foreach (var card in cards)
         {
             if (card.Preview is null)
                 continue;
-            var rect = ClientBounds(card.Preview);
+            var rect = ThumbnailBounds(card.Preview, scale, offset);
             var visible = rect.Right > viewport.Left && rect.Left < viewport.Right &&
                 rect.Bottom > viewport.Top && rect.Top < viewport.Bottom;
             if (visible)
@@ -547,13 +578,14 @@ public sealed partial class SwitchOverlay : Window
         }
     }
 
-    private Win32.Rect ClientBounds(FrameworkElement element)
+    private Win32.Rect ThumbnailBounds(FrameworkElement element, double scale, Win32.Point offset)
     {
+        // XAML 坐标先换算成物理像素，再加上已用像素表示的原点偏移。
         var rect = element.TransformToVisual(Surface).TransformBounds(
             new Rect(0, 0, element.ActualWidth, element.ActualHeight));
-        var dpi = Surface.XamlRoot.RasterizationScale;
-        return new Win32.Rect((int)Math.Round(rect.Left * dpi), (int)Math.Round(rect.Top * dpi),
-            (int)Math.Round(rect.Right * dpi), (int)Math.Round(rect.Bottom * dpi));
+        return new Win32.Rect((int)Math.Round(rect.Left * scale) + offset.X,
+            (int)Math.Round(rect.Top * scale) + offset.Y, (int)Math.Round(rect.Right * scale) + offset.X,
+            (int)Math.Round(rect.Bottom * scale) + offset.Y);
     }
 
     private void ReleaseThumbnails()

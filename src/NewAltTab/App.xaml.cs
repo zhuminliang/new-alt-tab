@@ -33,6 +33,7 @@ public partial class App : Application
         }
 
         overlay = new SwitchOverlay();
+        overlay.SetOpacity(OpacityPreference.Load());
         tray = new TrayMenu(overlay.Handle, Shutdown, overlay);
         catalog = new WindowCatalog();
         overlay.WarmUp(catalog.Capture());
