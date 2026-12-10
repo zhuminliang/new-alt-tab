@@ -47,11 +47,12 @@ public sealed partial class SwitchOverlay : Window
     private int opacity = 100;
     private readonly AppPresentation presentation = new();
     private readonly List<Card> cards = [];
+    private readonly List<(int Row, double Center)> previewPositions = [];
     private readonly Dictionary<nint, DwmThumbnails> thumbnails = [];
     private readonly SolidColorBrush transparent = new(Colors.Transparent);
     private readonly SolidColorBrush accent = new(ColorHelper.FromArgb(255, 0, 120, 212));
     private readonly SolidColorBrush selection = new(ColorHelper.FromArgb(28, 0, 120, 212));
-    private readonly SolidColorBrush hover = new(ColorHelper.FromArgb(20, 128, 128, 128));
+    private readonly SolidColorBrush previewOutline = new(ColorHelper.FromArgb(144, 128, 128, 128));
     private readonly SolidColorBrush labelOnLight = new(ColorHelper.FromArgb(255, 32, 32, 32));
     private readonly SolidColorBrush labelOnDark = new(Colors.White);
     private readonly DispatcherTimer frameTimer = new() { Interval = TimeSpan.FromMilliseconds(16) };
@@ -62,6 +63,7 @@ public sealed partial class SwitchOverlay : Window
     private SwitchMode mode;
     private int selectedIndex;
     private int pressedIndex = -1;
+    private PointerSelection pointer;
     private int renderFrames;
     private bool refreshQueued;
     private bool disposed;
@@ -71,7 +73,7 @@ public sealed partial class SwitchOverlay : Window
     private Win32.Rect workArea;
 
     internal event Action? ForegroundActivated;
-    internal event Action<int>? OptionPressed;
+    internal event Action<int>? OptionSelected;
     internal event Action<int>? OptionClicked;
     internal nint Handle { get; }
     internal bool IsVisible { get; private set; }
@@ -98,6 +100,7 @@ public sealed partial class SwitchOverlay : Window
         Win32.DwmSetWindowAttribute(Handle, 33, in round, sizeof(int));
         ApplyBackdrop();
         Scroller.ViewChanged += (_, _) => QueueThumbnails();
+        Surface.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(OnPointerMoved), true);
         Surface.SizeChanged += (_, _) => QueueThumbnails();
         Surface.ActualThemeChanged += (_, _) =>
         {
@@ -196,6 +199,8 @@ public sealed partial class SwitchOverlay : Window
 
     internal void ShowSession(SwitchSession session, nint originalForeground)
     {
+        Win32.GetCursorPos(out var position);
+        pointer = new PointerSelection(position);
         mode = session.Mode;
         SetMonitor(originalForeground);
         BuildCards(session);
@@ -247,6 +252,27 @@ public sealed partial class SwitchOverlay : Window
         ReleaseThumbnails();
         appWindow.Hide();
         Cloak(false);
+    }
+
+    internal int? FindVerticalOption(int index, bool up) =>
+        mode == SwitchMode.Windows ? PreviewNavigation.Find(previewPositions, index, up) : null;
+
+    private void OnPointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!IsVisible || !Win32.GetCursorPos(out var position) || !pointer.Moved(position))
+            return;
+
+        var point = e.GetCurrentPoint(null).Position;
+        foreach (var element in VisualTreeHelper.FindElementsInHostCoordinates(point, Surface))
+        {
+            var index = cards.FindIndex(card => card.Container == element);
+            if (index < 0)
+                continue;
+
+            if (index != selectedIndex)
+                OptionSelected?.Invoke(index);
+            break;
+        }
     }
 
     private void PresentFrame()
@@ -367,7 +393,7 @@ public sealed partial class SwitchOverlay : Window
                 e.Handled = true;
                 pressedIndex = index;
                 container.CapturePointer(e.Pointer);
-                OptionPressed?.Invoke(index);
+                OptionSelected?.Invoke(index);
             };
             container.PointerReleased += (_, e) =>
             {
@@ -379,8 +405,6 @@ public sealed partial class SwitchOverlay : Window
                 OptionClicked?.Invoke(index);
             };
             container.PointerCanceled += (_, _) => pressedIndex = -1;
-            container.PointerEntered += (_, _) => PaintCard(index, true);
-            container.PointerExited += (_, _) => PaintCard(index, false);
             cards.Add(new Card(container, outline, preview, icon, window, aspect, label));
             deck.Children.Add(container);
         }
@@ -389,14 +413,15 @@ public sealed partial class SwitchOverlay : Window
     private void PaintSelection()
     {
         for (var i = 0; i < cards.Count; i++)
-            PaintCard(i, false);
+            PaintCard(i);
     }
 
-    private void PaintCard(int index, bool hovered)
+    private void PaintCard(int index)
     {
         var card = cards[index];
-        card.Outline.BorderBrush = index == selectedIndex ? accent : transparent;
-        card.Outline.Background = index == selectedIndex ? selection : hovered ? hover : transparent;
+        card.Outline.BorderBrush = index == selectedIndex ? accent :
+            mode == SwitchMode.Windows ? previewOutline : transparent;
+        card.Outline.Background = index == selectedIndex ? selection : transparent;
         if (card.Label is not { } label)
             return;
         label.Visibility = index == selectedIndex ? Visibility.Visible : Visibility.Collapsed;
@@ -469,6 +494,7 @@ public sealed partial class SwitchOverlay : Window
 
     private void Position()
     {
+        previewPositions.Clear();
         var maxWidth = Math.Max(60, workArea.Width / scale - 32);
         double width, height;
         if (mode == SwitchMode.Apps)
@@ -520,6 +546,7 @@ public sealed partial class SwitchOverlay : Window
                     card.Icon.Height = glyph;
                     Canvas.SetLeft(card.Container, left);
                     Canvas.SetTop(card.Container, top);
+                    previewPositions.Add((r, left + sizes[i] / 2));
                     left += sizes[i] + AppCardGap;
                 }
             }

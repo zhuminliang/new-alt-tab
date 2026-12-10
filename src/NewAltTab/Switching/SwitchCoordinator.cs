@@ -29,7 +29,7 @@ internal sealed class SwitchCoordinator : IDisposable
         catalog.ForegroundChanged += DrainInputs;
         overlay.ForegroundActivated += DrainInputs;
         overlay.OptionClicked += CommitSelection;
-        overlay.OptionPressed += SelectOption;
+        overlay.OptionSelected += SelectOption;
         activationCheck = overlay.DispatcherQueue.CreateTimer();
         activationCheck.Interval = TimeSpan.FromMilliseconds(180);
         activationCheck.IsRepeating = false;
@@ -82,6 +82,11 @@ internal sealed class SwitchCoordinator : IDisposable
                 break;
             case SwitchInputKind.Move:
                 Move(input);
+                break;
+            case SwitchInputKind.MoveVertical:
+                if (session is { Selected: not null } current && overlay.IsVisible &&
+                    overlay.FindVerticalOption(current.SelectedIndex, input.Reverse) is { } index)
+                    SelectOption(index);
                 break;
             case SwitchInputKind.Cancel:
                 ReturnToOrigin();
@@ -223,6 +228,6 @@ internal sealed class SwitchCoordinator : IDisposable
         catalog.ForegroundChanged -= DrainInputs;
         overlay.ForegroundActivated -= DrainInputs;
         overlay.OptionClicked -= CommitSelection;
-        overlay.OptionPressed -= SelectOption;
+        overlay.OptionSelected -= SelectOption;
     }
 }

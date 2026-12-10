@@ -42,8 +42,7 @@ public sealed class SwitchSession
                 .Select(group => new SwitchOption(group)).ToList()
             : snapshot.Windows.Where(window => origin is not null && SameApp(window, origin))
                 .Select(window => new SwitchOption([window])).ToList();
-        return options.Count == 0 || (mode == SwitchMode.Apps && options.Count == 1 && origin is not null)
-            ? null : new SwitchSession(mode, options, origin, reverse);
+        return options.Count == 0 ? null : new SwitchSession(mode, options, origin, reverse);
     }
 
     public void Cycle(bool reverse)
@@ -90,8 +89,6 @@ public sealed class SwitchSession
 
         var next = options[index];
         options.RemoveAll(option => option.Windows.Count == 0);
-        if (Mode == SwitchMode.Apps && options.Count == 1 && IsOrigin(options[0]))
-            options.Clear();
         SelectedIndex = options.Count == 0 ? 0 : options.IndexOf(next);
         return true;
     }

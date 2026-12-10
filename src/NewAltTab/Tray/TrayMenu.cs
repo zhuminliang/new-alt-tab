@@ -53,7 +53,11 @@ internal sealed class TrayMenu : IDisposable
         var opacityMenu = CreatePopupMenu();
         try
         {
-            AppendMenu(menu, StartupRegistration.IsEnabled() ? 8u : 0u, 1, "开机自启动");
+            bool? startupEnabled = null;
+            try { startupEnabled = StartupRegistration.IsEnabled(); }
+            catch (Exception error) when (StartupRegistration.IsRegistrationError(error))
+            { ShowMessage("无法读取登录自启动设置。"); }
+            AppendMenu(menu, startupEnabled switch { true => 8u, false => 0u, null => 1u }, 1, "登录时启动");
             foreach (var level in OpacityPreference.Levels)
                 AppendMenu(opacityMenu, overlay.Opacity == level ? 8u : 0u, (nuint)level, $"{level}%");
             AppendMenu(menu, 0x10, (nuint)opacityMenu, "透明度");
@@ -61,11 +65,11 @@ internal sealed class TrayMenu : IDisposable
             Win32.GetCursorPos(out var point);
             Win32.SetForegroundWindow(hwnd);
             var command = TrackPopupMenu(menu, 0x102, point.X, point.Y, 0, hwnd, 0);
-            if (command == 1)
+            if (command == 1 && startupEnabled is { } enabled)
             {
-                try { StartupRegistration.SetEnabled(!StartupRegistration.IsEnabled()); }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
-                { ShowMessage("无法更新开机自启动设置。"); }
+                try { StartupRegistration.SetEnabled(!enabled); }
+                catch (Exception error) when (StartupRegistration.IsRegistrationError(error))
+                { ShowMessage("无法更新登录自启动设置。"); }
             }
             else if (OpacityPreference.Levels.Contains(command))
             {

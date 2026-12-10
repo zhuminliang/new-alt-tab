@@ -35,6 +35,9 @@ public partial class App : Application
         overlay = new SwitchOverlay();
         overlay.SetOpacity(OpacityPreference.Load());
         tray = new TrayMenu(overlay.Handle, Shutdown, overlay);
+        try { StartupRegistration.MigrateLegacy(); }
+        catch (Exception error) when (StartupRegistration.IsRegistrationError(error))
+        { tray.ShowMessage("无法迁移登录自启动设置。"); }
         catalog = new WindowCatalog();
         overlay.WarmUp(catalog.Capture());
         switching = new SwitchCoordinator(catalog, overlay, tray.ShowMessage);

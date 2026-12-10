@@ -6,7 +6,7 @@ using NewAltTab.Switching;
 
 namespace NewAltTab.Native;
 
-internal enum SwitchInputKind { Trigger, Move, Cancel, End }
+internal enum SwitchInputKind { Trigger, Move, MoveVertical, Cancel, End }
 internal readonly record struct SwitchInput(SwitchMode Mode, SwitchInputKind Kind, bool Reverse = false);
 
 internal sealed class KeyboardHook : IDisposable
@@ -16,8 +16,10 @@ internal sealed class KeyboardHook : IDisposable
     private const int Escape = 0x1b;
     private const int LeftAlt = 0xa4;
     private const int RightAlt = 0xa5;
-    private const int J = 0x4a;
-    private const int K = 0x4b;
+    private const int A = 0x41;
+    private const int D = 0x44;
+    private const int S = 0x53;
+    private const int W = 0x57;
 
     private readonly HookProc callback;
     private readonly ManualResetEventSlim ready = new();
@@ -33,8 +35,7 @@ internal sealed class KeyboardHook : IDisposable
     private bool capturedTab;
     private bool capturedBacktick;
     private bool capturedEscape;
-    private bool capturedJ;
-    private bool capturedK;
+    private int capturedNavigation;
     private bool cancelled;
     private SwitchMode? mode;
 
@@ -139,21 +140,23 @@ internal sealed class KeyboardHook : IDisposable
             return true;
         }
 
-        if (key is J or K)
+        if (key is A or D or W or S)
         {
-            ref var captured = ref (key == J ? ref capturedJ : ref capturedK);
+            var mask = 1 << (key - A);
+            var captured = (capturedNavigation & mask) != 0;
             if (keyUp)
             {
-                var handled = captured;
-                captured = false;
-                return handled;
+                capturedNavigation &= ~mask;
+                return captured;
             }
 
-            if (mode is not { } navigationMode || cancelled)
+            var vertical = key is W or S;
+            if (mode is not { } navigationMode || cancelled || (vertical && navigationMode != SwitchMode.Windows))
                 return captured;
 
-            captured = true;
-            onInput(new SwitchInput(navigationMode, SwitchInputKind.Move, key == J));
+            capturedNavigation |= mask;
+            onInput(new SwitchInput(navigationMode, vertical ? SwitchInputKind.MoveVertical : SwitchInputKind.Move,
+                key is A or W));
             return true;
         }
 

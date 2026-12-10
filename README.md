@@ -10,8 +10,8 @@ A Windows window switcher rebuilt with WinUI 3: `Alt+Tab` switches between apps,
 - **Most recently used**: windows are ordered by recent activation, and only windows on the current virtual desktop are listed.
 - **Live thumbnails**: window mode uses DWM thumbnails straight from the source windows, not static screenshots.
 - **Acrylic overlay**: five opacity levels (100 / 80 / 60 / 40 / 20%) in the tray menu, saved between runs. 100% is a solid color; lower levels need "Transparency effects" enabled in Windows settings.
-- **Keyboard and mouse**: hold Alt and use Tab / Shift+Tab / J / K / the scroll wheel to move; hover to highlight, click to switch, `Esc` to cancel.
-- **Tray resident**: start with Windows, opacity, and exit; a single-instance mutex prevents a second copy from starting.
+- **Keyboard and mouse**: hold Alt to move the selection using the shortcuts below or by moving the pointer onto a card. Release Alt or click to switch. Press `Esc` to cancel.
+- **Tray resident**: start at sign-in, adjust opacity, or exit. A single-instance mutex prevents a second copy from starting.
 
 ## Screenshots
 
@@ -27,7 +27,8 @@ A Windows window switcher rebuilt with WinUI 3: `Alt+Tab` switches between apps,
 | `Alt + Shift + Tab` | Cycle backward |
 | ``Alt + ` `` | Open the windows overlay (all windows of the current app) |
 | ``Alt + Shift + ` `` | Cycle backward |
-| `J` / `K` | Previous / next item |
+| `A` / `D` | Move left / right |
+| `W` / `S` | Choose the nearest thumbnail in the row above / below |
 | Scroll wheel | Move the selection |
 | Left click | Switch to the clicked card |
 | `Esc` | Cancel and return to the original window |
@@ -35,6 +36,8 @@ A Windows window switcher rebuilt with WinUI 3: `Alt+Tab` switches between apps,
 ## Build and run
 
 Requires the .NET 10 SDK and Windows 10 SDK (10.0.19041.0); target platform is x64.
+
+Launch the published executable from a stable location and approve the Windows administrator prompt. Enable **登录时启动** (Start at sign-in) in the tray menu. Windows then starts the app elevated at subsequent sign-ins without another UAC prompt. Use the same menu item to disable it.
 
 ```bash
 dotnet run --project src/NewAltTab/NewAltTab.csproj
